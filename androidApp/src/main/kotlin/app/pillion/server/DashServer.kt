@@ -108,7 +108,6 @@ object DashServer {
     private val sizeApplyLock = Any()
     private const val INITIAL_RESIZE_SETTLE_MS = 500L
     private const val YAHOO_SIZE_SETTLE_MS = 500L
-    private const val YAHOO_SIZE_WAIT_LIMIT_MS = 8_000L
     @Volatile private var sizeConfigured = false
     // Read on the capture/encode thread, written from the control channel (SIZE) — must be volatile.
     @Volatile private var outputWidth = 480
@@ -207,7 +206,9 @@ object DashServer {
             this.display = display
             displayId = display.display.displayId
             vdCreatedAtMs = SystemClock.elapsedRealtime()
-            startSecureCameraWatcher()
+            // Test only: disable the legacy SecureCamera panel restore (including
+            // its cancellation of panel-OFF retries). Keep all other power paths.
+            Log.i(TAG, "camera-panel: legacy restore disabled (power-state test)")
             Log.i(
                 TAG,
                 "trusted display created id=$displayId virtual=${virtualWidth}x$virtualHeight " +
@@ -596,8 +597,8 @@ object DashServer {
             Log.i(TAG, "promoted $component to display $displayId (relocate)")
             return
         }
-        // Both Yahoo paths (restart ON and OFF) wait until the current SIZE_READY
-        // has been sent, then an additional 500ms. No dependency on an initial image.
+        // Both Yahoo paths keep the 500ms settle after an already published SIZE_READY.
+        // Do not wait for a missing SIZE_READY (e.g. phone started before the bike).
         restartFrameGate = true
         latestJpeg = null
         latestSeq++
@@ -612,11 +613,11 @@ object DashServer {
             while (active()) {
                 val readyAt = lastSizeReadyAtMs
                 val now = SystemClock.elapsedRealtime()
-                if (readyAt > 0L && sizeConfigured && now - readyAt >= YAHOO_SIZE_SETTLE_MS) {
+                if (readyAt <= 0L || !sizeConfigured) break
+                if (now - readyAt >= YAHOO_SIZE_SETTLE_MS) {
                     settled = true
                     break
                 }
-                if (now - started >= YAHOO_SIZE_WAIT_LIMIT_MS) break
                 try { Thread.sleep(50L) } catch (_: InterruptedException) { return@Thread }
             }
             if (!active()) return@Thread
@@ -624,8 +625,8 @@ object DashServer {
             if (settled) {
                 Log.i(TAG, "VD SIZE-SETTLE: Yahoo SIZE_READY +500ms, waited=${waited}ms restart=$restartOnVd")
             } else {
-                // Diagnostic-only fallback: never hold the task forever if resize fails.
-                Log.w(TAG, "VD SIZE-SETTLE: SIZE_READY missing after ${waited}ms; old Yahoo order fallback restart=$restartOnVd")
+                // Keep the old fallback ordering, but enter it without the 8s timeout.
+                Log.i(TAG, "VD SIZE-SETTLE: SIZE_READY unavailable; skipping wait (${waited}ms) restart=$restartOnVd")
             }
             if (!active()) return@Thread
             if (restartOnVd) {
