@@ -13,7 +13,7 @@ import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -56,6 +56,7 @@ class CaptureService : Service() {
     private var dashModeSource: DashModeScreenSource? = null
     private var screenReceiver: BroadcastReceiver? = null
     private var powerProbeDisplayListener: DisplayManager.DisplayListener? = null
+    private var powerProbeDisplayThread: HandlerThread? = null
     private var powerProbeDisplayStates: String? = null
     private var lastPhoneDisplayState: Int? = null
     // Accessed under the same monitor as promoteDash/demoteDash.
@@ -305,12 +306,20 @@ class CaptureService : Service() {
         }
         powerProbeDisplayStates = powerProbeDisplays()
         lastPhoneDisplayState = manager.getDisplay(Display.DEFAULT_DISPLAY)?.state
-        manager.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
-        powerProbeDisplayListener = listener
-        recordPowerProbe("listener registered")
+        val thread = HandlerThread("pillion-display-power").apply { start() }
+        powerProbeDisplayThread = thread
+        try {
+            manager.registerDisplayListener(listener, Handler(thread.looper))
+            powerProbeDisplayListener = listener
+        } catch (t: Throwable) {
+            thread.quit()
+            powerProbeDisplayThread = null
+            throw t
+        }
+        recordPowerProbe("listener registered (worker)")
     }
 
-    // The listener runs on the main looper; serialize decisions with the
+    // The listener runs on a dedicated worker looper; serialize decisions with the
     // existing helper-ready and USER_PRESENT paths.
     @Synchronized
     private fun onPhoneDisplayState(state: Int?) {
@@ -449,14 +458,20 @@ class CaptureService : Service() {
             runCatching { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener) }
         }
         powerProbeDisplayListener = null
-        powerProbeDisplayStates = null
-        lastPhoneDisplayState = null
+        val displayThread = powerProbeDisplayThread
+        powerProbeDisplayThread = null
+        // Drop queued callbacks; an in-flight callback is joined off the main thread
+        // before the existing cleanup DEMOTE / socket shutdown.
+        displayThread?.quit()
         dashPromotedAtMs = 0L
         promotionGeneration++
         DiagnosticFlightRecorder.record("CAPTURE", "cleanup begin")
         val source = dashSource
         Thread({
             try {
+                displayThread?.join()
+                powerProbeDisplayStates = null
+                lastPhoneDisplayState = null
                 // Keep DEMOTE ahead of engine shutdown / scope cancellation, which can
                 // close the Helper socket. Sending here avoids Android's main-thread
                 // network restriction in Service.onDestroy().
