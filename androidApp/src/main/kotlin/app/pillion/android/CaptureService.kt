@@ -10,7 +10,10 @@ import android.content.IntentFilter
 import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.Looper
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -51,6 +54,8 @@ class CaptureService : Service() {
     private var dashSource: DashStreamScreenSource? = null
     private var dashModeSource: DashModeScreenSource? = null
     private var screenReceiver: BroadcastReceiver? = null
+    private var powerProbeDisplayListener: DisplayManager.DisplayListener? = null
+    private var powerProbeDisplayStates: String? = null
     @Volatile private var dashPromotedAtMs = 0L
     @Volatile private var dashSawLockedKeyguard = false
     @Volatile private var promotionGeneration = 0L
@@ -166,6 +171,7 @@ class CaptureService : Service() {
         dashModeSource = modeSource
         dashTarget = component
         registerDashScreenReceiver()
+        registerPowerProbeDisplayListener()
         runEngine(modeSource, fps, retryInitialConnection = true)
         intentTrialId?.let { id ->
             sendBroadcast(Intent(CcuAutoTrial.ACTION_CAPTURE_READY).setPackage(packageName)
@@ -222,6 +228,7 @@ class CaptureService : Service() {
                         "event=${action.substringAfterLast('.')} interactive=$interactive " +
                             "locked=${isKeyguardLockedNow()} promoted=${promotedAt != 0L} ageMs=$age"
                     )
+                    recordPowerProbe("broadcast ${action.substringAfterLast('.')}")
                     when (action) {
                         Intent.ACTION_SCREEN_OFF -> {
                             val promoted = dashPromotedAtMs
@@ -274,6 +281,58 @@ class CaptureService : Service() {
         DiagnosticFlightRecorder.record("VD", "v40 power receiver registered")
     }
 
+    // Test-only metadata. Display.state is the logical display state, not proof
+    // of physical panel illumination. Public APIs may not expose every display.
+    private fun powerProbeDisplays(): String = runCatching {
+        getSystemService(DisplayManager::class.java)?.displays
+            ?.sortedBy { it.displayId }
+            ?.joinToString(",") { display ->
+                val state = when (display.state) {
+                    android.view.Display.STATE_OFF -> "OFF"
+                    android.view.Display.STATE_ON -> "ON"
+                    android.view.Display.STATE_DOZE -> "DOZE"
+                    android.view.Display.STATE_DOZE_SUSPEND -> "DOZE_SUSPEND"
+                    else -> display.state.toString()
+                }
+                "${display.displayId}:$state"
+            } ?: "unavailable"
+    }.getOrDefault("unavailable")
+
+    private fun recordPowerProbe(reason: String, displays: String = powerProbeDisplays()) {
+        val interactive = getSystemService(PowerManager::class.java)?.isInteractive
+        val promotedAt = dashPromotedAtMs
+        val age = if (promotedAt == 0L) -1L else System.currentTimeMillis() - promotedAt
+        DiagnosticFlightRecorder.record(
+            "VD_PROBE",
+            "$reason interactive=$interactive locked=${isKeyguardLockedNow()} " +
+                "promoted=${promotedAt != 0L} ageMs=$age displays=$displays " +
+                "generation=$promotionGeneration ${dashSource?.debugSnapshot() ?: "noSource"}"
+        )
+    }
+
+    private fun registerPowerProbeDisplayListener() {
+        val manager = getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = changed(displayId, "added")
+            override fun onDisplayRemoved(displayId: Int) = changed(displayId, "removed")
+            override fun onDisplayChanged(displayId: Int) = changed(displayId, "changed")
+
+            private fun changed(displayId: Int, kind: String) {
+                if (stopping || _mode.value != CastMode.DASH) return
+                val states = powerProbeDisplays()
+                // Ignore refresh-rate, brightness and other changes that do not
+                // alter the visible display IDs or their logical power states.
+                if (states == powerProbeDisplayStates) return
+                powerProbeDisplayStates = states
+                recordPowerProbe("display $kind id=$displayId", states)
+            }
+        }
+        powerProbeDisplayStates = powerProbeDisplays()
+        manager.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        powerProbeDisplayListener = listener
+        recordPowerProbe("listener registered")
+    }
+
     private fun isKeyguardLockedNow(): Boolean {
         val manager = getSystemService(KeyguardManager::class.java) ?: return false
         return manager.isKeyguardLocked || manager.isDeviceLocked
@@ -288,6 +347,7 @@ class CaptureService : Service() {
         val generation = ++promotionGeneration
         dashSawLockedKeyguard = isKeyguardLockedNow()
         DiagnosticFlightRecorder.record("VD", "PROMOTE trigger=$reason locked=$dashSawLockedKeyguard")
+        recordPowerProbe("before PROMOTE")
         dashModeSource?.promote(component)
         scope.launch(Dispatchers.IO) {
             delay(250L)
@@ -298,7 +358,12 @@ class CaptureService : Service() {
             if (generation != promotionGeneration || stopping) return@launch
             val interactive = getSystemService(PowerManager::class.java)?.isInteractive
             DiagnosticFlightRecorder.record("VD", "POST_PROMOTE_SLEEP_CHECK interactive=$interactive")
-            if (interactive == false) demoteDash("post-promote sleep recovery")
+            recordPowerProbe("post-promote sleep check")
+            // Diagnostic experiment: retain the original check and timing but
+            // suppress only its forced DEMOTE to observe the underlying power edges.
+            if (interactive == false) {
+                DiagnosticFlightRecorder.record("VD_PROBE", "post-promote sleep recovery suppressed (test only)")
+            }
         }
     }
 
@@ -306,6 +371,7 @@ class CaptureService : Service() {
     private fun demoteDash(reason: String, force: Boolean = false) {
         if (stopping || (!force && dashPromotedAtMs == 0L)) return
         val wasPromoted = dashPromotedAtMs != 0L
+        recordPowerProbe("before DEMOTE: $reason")
         dashPromotedAtMs = 0L
         promotionGeneration++
         dashSawLockedKeyguard = false
@@ -365,6 +431,11 @@ class CaptureService : Service() {
         stopping = true
         screenReceiver?.let { runCatching { unregisterReceiver(it) } }
         screenReceiver = null
+        powerProbeDisplayListener?.let { listener ->
+            runCatching { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener) }
+        }
+        powerProbeDisplayListener = null
+        powerProbeDisplayStates = null
         dashPromotedAtMs = 0L
         promotionGeneration++
         DiagnosticFlightRecorder.record("CAPTURE", "cleanup begin")
