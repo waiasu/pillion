@@ -207,7 +207,9 @@ object DashServer {
             this.display = display
             displayId = display.display.displayId
             vdCreatedAtMs = SystemClock.elapsedRealtime()
-            startSecureCameraWatcher()
+            // Test only: disable the legacy SecureCamera panel restore (including
+            // its cancellation of panel-OFF retries). Keep all other power paths.
+            Log.i(TAG, "camera-panel: legacy restore disabled (power-state test)")
             Log.i(
                 TAG,
                 "trusted display created id=$displayId virtual=${virtualWidth}x$virtualHeight " +
