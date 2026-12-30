@@ -6,8 +6,8 @@ import app.pillion.core.DashAutoDriveSettings
 import app.pillion.core.ScreenSource
 
 /**
- * STATUS -> PROMOTING -> DASH, with isolated Yahoo text/Drive Mode experiment.
- * No change to reconnect, helper state, or the parent branch's STATUS diagnostics.
+ * STATUS -> PROMOTING -> DASH is lock-driven. Phone panel events do not change
+ * capture mode, Yahoo classification, road text or the drawing offset.
  */
 class DashModeScreenSource(
     private val dash: DashStreamScreenSource,
@@ -27,6 +27,12 @@ class DashModeScreenSource(
     private var arrivedAtMs = 0L
     private var returnUnknownSinceMs = 0L
     private var driveStickReadyAtMs = Long.MAX_VALUE
+    @Volatile private var taskOnVd = false
+    private var taskComponent: String? = null
+
+    init {
+        dash.onHelperRecreated = ::onHelperRecreated
+    }
 
     @Volatile private var mode = Mode.STATUS
     @Volatile private var promoteStartFrameSeq = 0L
@@ -39,15 +45,12 @@ class DashModeScreenSource(
         status.start()
         reloadStatus.start()
         dash.start()
-        YahooRoadText.observe(false)
         synchronized(roadLock) {
-            phase = DrivePhase.DETECTING
-            lastRoadSent = null
-            driveStickReadyAtMs = Long.MAX_VALUE
-            clearRoadPending = true
+            if (taskComponent == null) resetTaskPresentation(SystemClock.elapsedRealtime())
+            YahooRoadText.observe(taskOnVd && yahooFeatures && mode != Mode.STATUS)
         }
         lastStatusReportAtMs = SystemClock.elapsedRealtime()
-        DiagnosticFlightRecorder.record("VD_MODE", "STATUS initialized")
+        DiagnosticFlightRecorder.record("VD_MODE", "$mode initialized")
     }
 
     override fun resizeOutput(width: Int, height: Int) {
@@ -56,7 +59,7 @@ class DashModeScreenSource(
         dash.resizeOutput(width, height)
     }
 
-    override fun latestFrame(): ByteArray? = when (mode) {
+    override fun latestFrame(): ByteArray? = synchronized(roadLock) { when (mode) {
         Mode.STATUS -> {
             val now = SystemClock.elapsedRealtime()
             if (now - lastStatusReportAtMs >= 30_000L) {
@@ -105,7 +108,7 @@ class DashModeScreenSource(
             DiagnosticFlightRecorder.record("VD_MODE", "DASH -> PROMOTING frame lost: ${dash.debugSnapshot()}")
             status.latestFrame()
         }
-    }
+    } }
 
     override fun onRoadTransportReady() {
         synchronized(roadLock) {
@@ -123,7 +126,7 @@ class DashModeScreenSource(
             return@synchronized ""
         }
         // PROMOTING/VD frame loss must neither touch Yahoo nor advance a timer.
-        if (!yahooFeatures || mode != Mode.DASH) return@synchronized null
+        if (!yahooFeatures || !taskOnVd || mode != Mode.DASH) return@synchronized null
 
         val now = SystemClock.elapsedRealtime()
         val observed = YahooRoadText.current()
@@ -247,7 +250,7 @@ class DashModeScreenSource(
 
     override fun tapDashPoint(up: Boolean) {
         synchronized(roadLock) {
-            if (mode != Mode.DASH || SystemClock.elapsedRealtime() < dashReadyAtMs) return
+            if (!taskOnVd || mode != Mode.DASH || SystemClock.elapsedRealtime() < dashReadyAtMs) return
             if (!yahooFeatures) {
                 dash.tapStickPoint(up, false)
                 return
@@ -263,49 +266,62 @@ class DashModeScreenSource(
         }
     }
 
-    fun promote(component: String) {
-        dashReadyAtMs = Long.MAX_VALUE
-        promoteStartFrameSeq = dash.receivedFrameSequence()
-        promotingStartedAtMs = SystemClock.elapsedRealtime()
-        promotionWaitLevel = 0
-        status.reset()
-        reloadStatus.reset()
-        reloadMaskUntilMs = if (yahooFeatures && component.startsWith("jp.co.yahoo.android.apps.navi/"))
-            promotingStartedAtMs + 4_000L else 0L
-        mode = Mode.PROMOTING
-        // A new PROMOTE is the only way to re-arm classification after DRIVE.
-        synchronized(roadLock) {
-            phase = DrivePhase.DETECTING
-            lastRoadSent = null
-            driveStickReadyAtMs = Long.MAX_VALUE
-            clearRoadPending = false
-            promoteAtMs = promotingStartedAtMs
-            arrivedAtMs = 0L
-            returnUnknownSinceMs = 0L
-        }
-        YahooRoadText.observe(yahooFeatures && component.startsWith("jp.co.yahoo.android.apps.navi/"))
-        DiagnosticFlightRecorder.record("VD_MODE", "STATUS -> PROMOTING startSeq=$promoteStartFrameSeq")
-        dash.promote(component)
-        Log.i(TAG, "STATUS -> PROMOTING $component")
+    private fun resetTaskPresentation(now: Long) {
+        // Caller holds roadLock. Only a task placement change or a fresh Helper resets this phase.
+        phase = DrivePhase.DETECTING
+        lastRoadSent = null
+        driveStickReadyAtMs = Long.MAX_VALUE
+        clearRoadPending = true
+        promoteAtMs = now
+        arrivedAtMs = 0L
+        returnUnknownSinceMs = 0L
     }
 
-    fun demote() {
-        val previousMode = mode
+    private fun awaitFreshTaskFrame(now: Long) {
         dashReadyAtMs = Long.MAX_VALUE
-        reloadMaskUntilMs = 0L
-        mode = Mode.STATUS
-        YahooRoadText.observe(false)
-        synchronized(roadLock) {
-            phase = DrivePhase.DETECTING
-            clearRoadPending = true
-            driveStickReadyAtMs = Long.MAX_VALUE
-            lastRoadSent = null
-        }
-        lastStatusReportAtMs = SystemClock.elapsedRealtime()
+        promoteStartFrameSeq = dash.receivedFrameSequence()
+        promotingStartedAtMs = now
+        promotionWaitLevel = 0
+        if (mode != Mode.STATUS) mode = Mode.PROMOTING
+    }
+
+    /** True lock/unlock owns both placement and presentation, never a phone panel edge. */
+    fun setTaskPlacement(component: String, onVd: Boolean): Unit = synchronized(roadLock) {
+        if (taskComponent == component && taskOnVd == onVd) return@synchronized
+        val previousMode = mode
+        taskComponent = component
+        taskOnVd = onVd
+        val now = SystemClock.elapsedRealtime()
+        resetTaskPresentation(now)
         status.reset()
-        DiagnosticFlightRecorder.record("VD_MODE", "$previousMode -> STATUS demote")
-        dash.demote()
-        Log.i(TAG, "DASH -> STATUS")
+        if (onVd) {
+            reloadStatus.reset()
+            mode = Mode.PROMOTING
+            awaitFreshTaskFrame(now)
+            clearRoadPending = false
+            reloadMaskUntilMs = if (yahooFeatures) now + 4_000L else 0L
+        } else {
+            mode = Mode.STATUS
+            dashReadyAtMs = Long.MAX_VALUE
+            reloadMaskUntilMs = 0L
+            lastStatusReportAtMs = now
+        }
+        dash.setTaskPlacement(component, onVd)
+        YahooRoadText.observe(onVd && yahooFeatures)
+        DiagnosticFlightRecorder.record("VD_MODE", "$previousMode -> $mode lock=$onVd startSeq=$promoteStartFrameSeq phase=$phase")
+        DiagnosticFlightRecorder.record("VD_TASK", "presentation reset target=${if (onVd) "VD" else "PHONE"}")
+    }
+
+    private fun onHelperRecreated(): Unit = synchronized(roadLock) {
+        // Actual VD destruction/recreation can require a new launch, unlike a TCP reconnect
+        // to the same Helper. Reclassify Yahoo in that case instead of keeping stale DRIVE.
+        if (!taskOnVd) return@synchronized
+        val now = SystemClock.elapsedRealtime()
+        resetTaskPresentation(now)
+        awaitFreshTaskFrame(now)
+        reloadMaskUntilMs = if (yahooFeatures) now + 4_000L else 0L
+        dash.setDisplayOffset(0)
+        YahooRoadText.observe(yahooFeatures && mode != Mode.STATUS)
     }
 
     fun quit() = dash.quit()

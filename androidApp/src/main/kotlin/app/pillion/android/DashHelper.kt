@@ -218,7 +218,7 @@ object DashHelper {
         }
     }
 
-    /** Our helper is alive only if it accepts the saved per-spawn token. */
+    /** Our helper is alive and compatible only if it accepts the saved token and protocol. */
     fun isRunning(context: Context): Boolean =
         runCatching { connectAuthenticated(context, CONNECT_TIMEOUT_MS).close() }.isSuccess
 
@@ -232,7 +232,7 @@ object DashHelper {
      * Authenticate before exchanging any command or JPEG frames. The token is re-read for
      * every connection so watchdog respawns and restarts of the app keep working.
      */
-    fun connectAuthenticated(context: Context, connectTimeoutMs: Int): Socket {
+    fun connectAuthenticated(context: Context, connectTimeoutMs: Int, onInstance: ((Int) -> Unit)? = null): Socket {
         val token = checkNotNull(token(context)) { "no dash helper token yet" }
         val socket = Socket()
         try {
@@ -242,8 +242,13 @@ object DashHelper {
             socket.getOutputStream().apply { write("AUTH $token\n".toByteArray()); flush() }
             val ack = ByteArray(3)
             DataInputStream(socket.getInputStream()).readFully(ack) // no frame-byte prefetch
-            check(String(ack) == "OK\n") { "dash helper rejected the token" }
+            // Old helpers have a different power/capture protocol. Reject their reply
+            // so the existing ensureRunning path respawns the version matching this APK.
+            check(String(ack) == DashServer.AUTH_REPLY) { "dash helper token or protocol mismatch" }
             socket.soTimeout = 0
+            // Non-authentication identity only: distinguish a fresh spawn from TCP reconnect.
+            // Never expose the token or log this fingerprint.
+            onInstance?.invoke(token.hashCode())
             return socket
         } catch (t: Throwable) {
             runCatching { socket.close() }

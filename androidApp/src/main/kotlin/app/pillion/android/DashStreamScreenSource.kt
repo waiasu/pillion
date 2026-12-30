@@ -10,6 +10,7 @@ import app.pillion.core.DashMarginColor
 import app.pillion.core.DashDpi
 import app.pillion.core.DashFrameGate
 import app.pillion.core.DashSizeRequest
+import app.pillion.core.DashSessionCommandState
 import app.pillion.core.ScreenSource
 import app.pillion.server.DashServer
 import java.io.DataInputStream
@@ -39,34 +40,44 @@ class DashStreamScreenSource(
     private val markerMs = DashTapSettings.markerDurationMs(sessionFps)
     private val thread = Thread(::readLoop).apply { isDaemon = true }
     @Volatile private var running = false
+    @Volatile private var ending = false
     @Volatile private var socket: Socket? = null
     @Volatile private var latest: ByteArray? = null
     @Volatile private var lastFrameAt: Long = 0
     @Volatile private var receiveSeq: Long = 0
     @Volatile private var staleLogged = false
-    @Volatile private var desiredComponent: String? = null
-    @Volatile private var explicitDemote = false
-    @Volatile private var desiredOffsetPx = 0
+    @Volatile private var desiredState = DashSessionCommandState()
+    @Volatile var onHelperRecreated: (() -> Unit)? = null
     private val gate = DashFrameGate()
     private val stateLock = Any()
 
     override fun start() {
-        if (running) return
+        if (running || ending) return
         running = true
         thread.start()
     }
 
     private fun readLoop() {
+        var previousHelper: Int? = null
         while (running) {
             var activeSocket: Socket? = null
             try {
                 // Re-authenticate on each TCP reconnect (including a watchdog helper respawn).
-                val s = DashHelper.connectAuthenticated(appContext, CONNECT_TIMEOUT_MS)
+                val s = DashHelper.connectAuthenticated(appContext, CONNECT_TIMEOUT_MS) { instance ->
+                    if (previousHelper != null && previousHelper != instance) {
+                        DiagnosticFlightRecorder.record("VD_TASK", "helper respawn; reinitialize task presentation")
+                        onHelperRecreated?.invoke()
+                    }
+                    previousHelper = instance
+                }
                 activeSocket = s
-                socket = s
-                Log.d(TAG, "dash stream: connected to 127.0.0.1:${DashServer.PORT}")
-                DiagnosticFlightRecorder.record("VD_TCP", "helper connected")
-                syncDesiredState(s)
+                synchronized(writeLock) {
+                    if (!running) { s.close(); return }
+                    socket = s
+                    Log.d(TAG, "dash stream: connected to 127.0.0.1:${DashServer.PORT}")
+                    DiagnosticFlightRecorder.record("VD_TCP", "helper connected")
+                    syncDesiredState(s)
+                }
                 val data = DataInputStream(s.getInputStream().buffered())
                 while (running) {
                     val len = data.readInt()
@@ -93,7 +104,8 @@ class DashStreamScreenSource(
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeByteArray(frame, 0, frame.size, bounds)
                     synchronized(stateLock) {
-                        if (s === socket && gate.accepts(bounds.outWidth, bounds.outHeight)) {
+                        if (s === socket && desiredState.capturing &&
+                            gate.accepts(bounds.outWidth, bounds.outHeight)) {
                             latest = frame
                             receiveSeq++
                             lastFrameAt = SystemClock.elapsedRealtime()
@@ -125,7 +137,7 @@ class DashStreamScreenSource(
      */
     override fun latestFrame(): ByteArray? {
         synchronized(stateLock) {
-            if (socket == null || !gate.isReady()) return null
+            if (socket == null || !gate.isReady() || !desiredState.capturing) return null
             val frame = latest ?: return null
             val age = SystemClock.elapsedRealtime() - lastFrameAt
             if (age >= STATIC_FRAME_LOG_MS) {
@@ -198,30 +210,63 @@ class DashStreamScreenSource(
         return send(s, "TAP ${x.coerceIn(0, 100)} ${y.coerceIn(0, 100)} $markerMs\n")
     }
 
-    /** Drawing-only vertical offset; keep the requested value across helper TCP reconnects. */
-    fun setDisplayOffset(offsetPx: Int) {
+    /** Offset belongs to the task and survives a power-only cycle and TCP reconnect. */
+    fun setDisplayOffset(offsetPx: Int): Unit = synchronized(writeLock) {
         val value = offsetPx.coerceIn(0, 20)
-        if (desiredOffsetPx == value) return
-        desiredOffsetPx = value
-        send("OFFSET $value\n")
+        if (desiredState.offsetPx != value) {
+            desiredState = desiredState.withOffset(value)
+            send("OFFSET $value\n")
+        }
     }
 
-    /** Tell the helper to move the foreground app onto the dash display and start encoding. */
-    fun promote(component: String) {
-        synchronized(stateLock) { latest = null }
-        desiredOffsetPx = 0
-        desiredComponent = component
-        explicitDemote = false
-        send("PROMOTE $component ${if (restartOnVd) 1 else 0}\n")
+    /** Lock-owned task and capture/heartbeat. No extra restart on a repeated lock state. */
+    fun setTaskPlacement(component: String, onVd: Boolean): Unit = synchronized(writeLock) {
+        val next = desiredState.placeTask(component, onVd)
+        if (next != desiredState) {
+            desiredState = next
+            synchronized(stateLock) { latest = null }
+            next.taskCommand(restartOnVd)?.let(::send)
+        }
     }
 
-    /** Tell the helper to move the app back to the phone and stop encoding. */
-    fun demote() {
-        desiredOffsetPx = 0
-        desiredComponent = null
-        explicitDemote = true
-        latest = null
-        send("DEMOTE\n")
+    /** Preserve the Display 0 panel path, but never invalidate the current VD image. */
+    fun blankPanel(): Unit = synchronized(writeLock) {
+        desiredState = desiredState.blankPanel()
+        send("PANEL_OFF\n")
+    }
+
+    /** Restore only the physical phone panel; the locked VD session stays live. */
+    fun restorePanel(): Unit = synchronized(writeLock) {
+        desiredState = desiredState.restorePanel()
+        send("PANEL_ON\n")
+    }
+
+    /** A real Stop must return the task even when the phone remains locked. */
+    fun endSession(component: String, keepHelper: Boolean) {
+        // Stop stream reconnects before the terminal command, so no stale task request is replayed.
+        ending = true
+        running = false
+        synchronized(writeLock) {
+            desiredState = desiredState.placeTask(component, false).restorePanel()
+            synchronized(stateLock) { gate.pause(); latest = null }
+            runCatching { socket?.close() }
+            socket = null
+        }
+        // Use a bounded, authenticated control connection with no SIZE/JPEG traffic. The
+        // reply confirms the bounded return attempt and wake sequence ran before CCU cleanup.
+        runCatching {
+            DashHelper.connectAuthenticated(appContext, STOP_CONNECT_TIMEOUT_MS).use { s ->
+                s.soTimeout = STOP_REPLY_TIMEOUT_MS
+                check(send(s, "END_SESSION $component ${if (keepHelper) 1 else 0}\n"))
+                val reply = ByteArray(DashServer.END_SESSION_REPLY.length)
+                DataInputStream(s.getInputStream()).readFully(reply)
+                check(String(reply) == DashServer.END_SESSION_REPLY)
+                DiagnosticFlightRecorder.record("VD_TASK", "END_SESSION acknowledged")
+            }
+        }.onFailure {
+            Log.w(TAG, "dash stream: END_SESSION unavailable", it)
+            DiagnosticFlightRecorder.record("VD_TASK", "END_SESSION failed: ${it.javaClass.simpleName}")
+        }
     }
 
     /**
@@ -234,14 +279,15 @@ class DashStreamScreenSource(
         stop()
     }
 
-    private fun send(line: String) {
+    private fun send(line: String) = synchronized(writeLock) {
         val s = socket ?: run {
             Log.d(TAG, "dash stream: queued ${line.trim()} until helper connects")
-            if (line.startsWith("PROMOTE ") || line == "DEMOTE\n")
+            if (isStateCommand(line))
                 DiagnosticFlightRecorder.record("VD_TCP", "helper not connected; queued ${line.trim().substringBefore(' ')}")
-            return
+            return@synchronized
         }
         send(s, line)
+        Unit
     }
 
     private fun syncDesiredState(s: Socket) {
@@ -250,34 +296,32 @@ class DashStreamScreenSource(
             gate.reconnect()
         }
         request?.let { send(s, "SIZE ${it.width} ${it.height} ${it.revision} $sessionDpi ${margins.left} ${margins.bottom} ${marginColor.name}\n") }
-        val component = desiredComponent
+        val desired = desiredState
         DiagnosticFlightRecorder.record(
             "VD_TCP",
-            "helper resync sizeRequest=${request != null} desired=${if (component != null) "PROMOTE" else if (explicitDemote) "DEMOTE" else "STATUS"}"
+            "helper resync sizeRequest=${request != null} panel=${desired.panelCommand()?.trim() ?: "UNSET"} task=${if (desired.taskComponent == null) "UNSET" else if (desired.taskOnVd) "VD" else "PHONE"} capture=${desired.capturing}"
         )
-        if (component == null) {
-            if (explicitDemote) send(s, "DEMOTE\n")
-        } else {
-            Log.d(TAG, "dash stream: syncing pending PROMOTE $component")
-            send(s, "PROMOTE $component ${if (restartOnVd) 1 else 0} $desiredOffsetPx\n")
-        }
+        desired.replayCommands(restartOnVd).forEach { send(s, it) }
     }
+
+    private fun isStateCommand(line: String): Boolean = line.startsWith("PANEL_") ||
+        line.startsWith("TASK_") || line.startsWith("END_SESSION ")
 
     private fun send(s: Socket, line: String): Boolean {
         synchronized(writeLock) {
             return runCatching { s.getOutputStream().apply { write(line.toByteArray()); flush() } }
                 .onSuccess {
-                    if (line.startsWith("PROMOTE ") || line == "DEMOTE\n")
+                    if (isStateCommand(line))
                         DiagnosticFlightRecorder.record("VD_TCP", "sent ${line.trim().substringBefore(' ')} to helper")
                 }
                 .onFailure {
-                    if (line.startsWith("PROMOTE ") || line == "DEMOTE\n")
+                    if (isStateCommand(line))
                         DiagnosticFlightRecorder.record(
                             "VD_TCP", "helper command send failed: ${line.trim().substringBefore(' ')} ${it.javaClass.simpleName}"
                         )
                     // The phone can silently tear down this loopback socket on screen-off, so a write
-                    // at lock time (PROMOTE) fails. Close it to wake the read loop, which reconnects
-                    // and replays desiredComponent via syncDesiredState — self-healing the command.
+                    // at screen-off fails. Close it to wake the read loop, which reconnects
+                    // and replays the independent panel/lock snapshot via syncDesiredState.
                     Log.d(TAG, "dash stream: send failed for ${line.trim()}: ${it.javaClass.simpleName}; reconnecting")
                     runCatching { s.close() }
                 }.isSuccess
@@ -287,19 +331,22 @@ class DashStreamScreenSource(
     private val writeLock = Any()
 
     override fun stop() {
+        ending = true
         running = false
         synchronized(stateLock) {
             gate.pause()
             latest = null
         }
         runCatching { socket?.close() }
-        desiredComponent = null
+        synchronized(writeLock) { desiredState = DashSessionCommandState() }
     }
 
     private companion object {
         const val TAG = "Pillion"
         const val MAX_FRAME = 4 * 1024 * 1024
         const val CONNECT_TIMEOUT_MS = 2000
+        const val STOP_CONNECT_TIMEOUT_MS = 500
+        const val STOP_REPLY_TIMEOUT_MS = 3500
         const val RETRY_MS = 300L
 
         /** Diagnostic threshold only; a connected helper may keep a static frame indefinitely. */

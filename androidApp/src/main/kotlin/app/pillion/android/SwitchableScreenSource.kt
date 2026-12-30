@@ -16,6 +16,7 @@ class SwitchableScreenSource(
 ) : ScreenSource {
 
     @Volatile private var useDash = false
+    private var activeComponent: String? = null
 
     override fun start() {
         mirror.start()
@@ -36,15 +37,21 @@ class SwitchableScreenSource(
     }
 
     /** Phone locked: promote the foreground app to the dash and stream it. */
+    @Synchronized
     fun promote(component: String) {
-        dash.promote(component)
+        activeComponent = component
+        dash.setTaskPlacement(component, true)
+        dash.blankPanel()
         useDash = true
     }
 
     /** Phone unlocked: return to mirroring and move the app back to the phone. */
+    @Synchronized
     fun demote() {
         useDash = false
-        dash.demote()
+        activeComponent?.let { dash.setTaskPlacement(it, false) }
+        activeComponent = null
+        dash.restorePanel()
     }
 
     /** End the session: stop mirroring and tell the (detached) helper to release the display + exit. */

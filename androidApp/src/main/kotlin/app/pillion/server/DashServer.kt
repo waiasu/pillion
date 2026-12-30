@@ -25,6 +25,7 @@ import app.pillion.core.DashDpi
 import app.pillion.core.DashCaptureGeometry
 import app.pillion.core.DashFrameGate
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -66,6 +67,9 @@ object DashServer {
     private const val TAG = "PillionDash"
     const val PORT = 28115 // loopback frame port (app connects to 127.0.0.1:PORT)
     const val TOKEN_ENV = "PILLION_DASH_TOKEN"
+    // K2: capture follows lock placement; panel commands no longer stop heartbeat/encoding.
+    const val AUTH_REPLY = "K2\n"
+    const val END_SESSION_REPLY = "DONE\n"
     private const val AUTH_TIMEOUT_MS = 2_000
     @Volatile private var authToken: String? = null
 
@@ -134,24 +138,26 @@ object DashServer {
     private var encodeMsMax = 0L
 
     @Volatile private var latestJpeg: ByteArray? = null
-    @Volatile private var restartFrameGate = false
-    @Volatile private var promotionGeneration = 0L
+    @Volatile private var restartFrameGate = true // no task on VD yet
+    @Volatile private var captureGeneration = 0L
     @Volatile private var latestSeq = 0L
 
-    // Battery: encode only while a foreground app is promoted (phone locked). Idle otherwise.
+    // Lock-driven capture and heartbeat, independent of the phone panel request.
     @Volatile private var capturing = false
+    @Volatile private var panelBlankRequested = false
     @Volatile private var displayId = -1
-    @Volatile private var lastComponent: String? = null
+    private class TaskPlacement(val component: String, val onVd: Boolean, val restartOnVd: Boolean)
+    private val taskLock = Any()
+    @Volatile private var desiredTask: TaskPlacement? = null
+    private var pendingTask: Future<*>? = null
+    private val taskExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "pillion-task-placement").apply { isDaemon = true }
+    }
     @Volatile private var keepAlive: Thread? = null
     @Volatile private var panelOffRetry: Thread? = null
-    @Volatile private var secureCameraWatcher: Thread? = null
-    @Volatile private var secureCameraPanelRestore: Thread? = null
 
     private const val KEEP_ALIVE_MS = 3000L // poke the dash display group well under its ~10s idle timeout
     private val PANEL_OFF_RETRY_DELAYS_MS = longArrayOf(100L, 700L, 1500L)
-    private const val SECURE_CAMERA_POLL_MS = 250L
-    private const val SECURE_CAMERA_SETTLE_MS = 500L
-    private const val GOOGLE_CAMERA_PACKAGE = "com.google.android.GoogleCamera"
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -206,18 +212,18 @@ object DashServer {
             this.display = display
             displayId = display.display.displayId
             vdCreatedAtMs = SystemClock.elapsedRealtime()
-            // Test only: disable the legacy SecureCamera panel restore (including
-            // its cancellation of panel-OFF retries). Keep all other power paths.
-            Log.i(TAG, "camera-panel: legacy restore disabled (power-state test)")
             Log.i(
                 TAG,
                 "trusted display created id=$displayId virtual=${virtualWidth}x$virtualHeight " +
                     "output=${outputWidth}x$outputHeight dpi=$dpi",
             )
 
-            // The display starts empty (idle, no encoding). The app sends PROMOTE on screen-off and
-            // DEMOTE on unlock over the socket. An optional arg promotes immediately (dev/testing).
-            if (launchComponent != null) promoteApp(launchComponent)
+            // The display starts empty (idle, no encoding). Power and task placement are
+            // separate commands. An optional component still starts both for dev/testing.
+            if (launchComponent != null) {
+                setLockedTask(launchComponent, true, false)
+                blankPanel()
+            }
             startTcpServer()
             Log.i(TAG, "ready, serving frames on 127.0.0.1:$PORT")
         } catch (t: Throwable) {
@@ -236,14 +242,21 @@ object DashServer {
         val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
         try {
             if (!capturing || !sizeConfigured || restartFrameGate) return
+            val task = desiredTask
+            val capture = captureGeneration
             val now = System.currentTimeMillis()
             if (now - lastEncodeMs < MIN_INTERVAL_MS) return
             lastEncodeMs = now
             val encodeStart = System.currentTimeMillis()
             val jpeg = toJpeg(image)
             val encodeMs = System.currentTimeMillis() - encodeStart
-            latestJpeg = jpeg
-            latestSeq++
+            synchronized(taskLock) {
+                // A queued old frame must not cross a lock/capture transition.
+                if (!capturing || !sizeConfigured || restartFrameGate || task !== desiredTask ||
+                    capture != captureGeneration || reader !== captureReader) return
+                latestJpeg = jpeg
+                latestSeq++
+            }
             logEncodeStats(jpeg.size, encodeMs)
         } catch (_: Throwable) {
             // drop this frame
@@ -277,7 +290,7 @@ object DashServer {
             runCatching { client.close() }
             return
         }
-        // Reverse channel: the app sends "PROMOTE <component>" on screen-off and "DEMOTE" on unlock.
+        // Reverse channel: PANEL_OFF/ON control the phone; TASK_VD/PHONE control lock capture.
         try {
             client.tcpNoDelay = true
             val out = DataOutputStream(BufferedOutputStream(client.getOutputStream()))
@@ -290,10 +303,10 @@ object DashServer {
             while (!client.isClosed) {
                 val seq = latestSeq
                 val frame = latestJpeg
-                if (sizeReadyForClient.get() && frame != null && seq != sentSeq) {
+                if (sizeReadyForClient.get() && capturing && !restartFrameGate && frame != null && seq != sentSeq) {
                     synchronized(writeLock) {
                         // The first frame on this TCP connection must follow SIZE_READY.
-                        if (sizeReadyForClient.get() && frame === latestJpeg && sizeConfigured) {
+                        if (sizeReadyForClient.get() && capturing && !restartFrameGate && frame === latestJpeg && sizeConfigured) {
                             out.writeInt(frame.size)
                             out.write(frame)
                             out.flush()
@@ -325,7 +338,7 @@ object DashServer {
             }
         }
         client.soTimeout = 0
-        client.getOutputStream().apply { write("OK\n".toByteArray()); flush() }
+        client.getOutputStream().apply { write(AUTH_REPLY.toByteArray()); flush() }
         return input
     }
 
@@ -352,14 +365,29 @@ object DashServer {
             while (true) {
                 val line = input.readLine()?.trim() ?: break
                 when {
-                    line.startsWith("PROMOTE ") -> {
-                        val fields = line.removePrefix("PROMOTE ").trim().split(" ")
-                        displayOffsetPx = fields.getOrNull(2)?.toIntOrNull()?.takeIf { it in 0..20 } ?: 0
-                        promoteApp(fields.firstOrNull().orEmpty(), fields.getOrNull(1) == "1")
+                    line == "PANEL_OFF" -> blankPanel()
+                    line == "PANEL_ON" -> restorePanel()
+                    line.startsWith("TASK_VD ") -> {
+                        val fields = line.removePrefix("TASK_VD ").trim().split(" ")
+                        val offset = fields.getOrNull(2)?.toIntOrNull()?.coerceIn(0, 20) ?: 0
+                        setLockedTask(fields.firstOrNull().orEmpty(), true, fields.getOrNull(1) == "1", offset)
                     }
-                    line == "DEMOTE" -> {
-                        displayOffsetPx = 0
-                        demoteApp()
+                    line.startsWith("TASK_PHONE ") -> {
+                        setLockedTask(line.removePrefix("TASK_PHONE ").trim(), false, false)
+                    }
+                    line.startsWith("END_SESSION ") -> {
+                        val fields = line.removePrefix("END_SESSION ").trim().split(" ")
+                        val keep = fields.getOrNull(1) == "1"
+                        returnTaskAndDemote(fields.firstOrNull())
+                        try {
+                            synchronized(writeLock) {
+                                out.write(END_SESSION_REPLY.toByteArray())
+                                out.flush()
+                            }
+                        } finally {
+                            if (!keep) System.exit(0)
+                        }
+                        break
                     }
                     line.startsWith("OFFSET ") -> {
                         line.removePrefix("OFFSET ").trim().toIntOrNull()?.takeIf { it in 0..20 }?.let { displayOffsetPx = it }
@@ -410,11 +438,11 @@ object DashServer {
     private fun tapDashPercent(xPercent: Int, yPercent: Int, durationMs: Long, clientAlive: AtomicBoolean) {
         val targetDisplay = displayId
         val epoch = tapEpoch
-        if (!clientAlive.get() || !capturing || !sizeConfigured || targetDisplay < 0) return
+        if (!clientAlive.get() || !capturing || !sizeConfigured || restartFrameGate || targetDisplay < 0) return
         val x = ((virtualWidth - 1L) * xPercent / 100L).toInt()
         val y = ((virtualHeight - 1L) * yPercent / 100L).toInt()
         captureHandler?.post {
-            if (!capturing || !sizeConfigured || targetDisplay != displayId) return@post
+            if (!capturing || !sizeConfigured || restartFrameGate || epoch != tapEpoch || targetDisplay != displayId) return@post
             markerX = margins.left + (outputWidth - margins.left - 1) * xPercent / 100f
             markerY = (outputHeight - margins.bottom - 1) * yPercent / 100f
             markerUntilMs = SystemClock.elapsedRealtime() + durationMs
@@ -427,7 +455,7 @@ object DashServer {
                     markerUntilMs = 0L
                     // Restore the newest clean image even if VD is static after the tap.
                     markerCleanBitmap?.let { clean ->
-                        if (capturing && sizeConfigured) {
+                        if (capturing && sizeConfigured && !restartFrameGate) {
                             val out = ByteArrayOutputStream()
                             clean.compress(Bitmap.CompressFormat.JPEG, quality, out)
                             latestJpeg = out.toByteArray()
@@ -441,7 +469,7 @@ object DashServer {
         }
         // Never block SIZE/PROMOTE/DEMOTE or image stream while shell input is executing.
         tapExecutor.execute {
-            if (clientAlive.get() && capturing && sizeConfigured && displayId == targetDisplay && tapEpoch == epoch) {
+            if (clientAlive.get() && capturing && sizeConfigured && !restartFrameGate && displayId == targetDisplay && tapEpoch == epoch) {
                 val rc = exec("input", "-d", targetDisplay.toString(), "tap", x.toString(), y.toString())
                 if (rc != 0) Log.w(TAG, "dash tap failed rc=$rc")
             }
@@ -581,132 +609,215 @@ object DashServer {
 
     private data class SizeReady(val revision: Int, val width: Int, val height: Int)
 
-    /** v40-style native Yahoo restart avoids carrying an old Mapbox renderer to the VD. */
-    private fun promoteApp(component: String, restartOnVd: Boolean = false) {
-        if (displayId < 0 || component.isEmpty()) return
-        val generation = ++promotionGeneration
-        resetMarker()
-        lastComponent = component
-        capturing = true
-        startHeartbeat()
-        setMainDisplayPower(false)
-        startPanelOffRetries()
-        if (component.substringBefore('/') != "jp.co.yahoo.android.apps.navi") {
-            restartFrameGate = false
-            relocateApp(component, displayId)
-            Log.i(TAG, "promoted $component to display $displayId (relocate)")
-            return
+    /** Lock/unlock owns capture and heartbeat in addition to the existing task request. */
+    @Synchronized
+    private fun setLockedTask(component: String, onVd: Boolean, restartOnVd: Boolean, offsetPx: Int = 0) {
+        if (displayId < 0 || component.isBlank()) return
+        displayOffsetPx = if (onVd) offsetPx else 0
+        if (onVd) {
+            // Wake the VD before relocating/launching. A same-Helper replay is idempotent.
+            setCaptureActive(true)
+            requestTaskPlacement(component, true, restartOnVd)
+        } else {
+            setCaptureActive(false)
+            requestTaskPlacement(component, false, false)
         }
-        // Both Yahoo paths keep the 500ms settle after an already published SIZE_READY.
-        // Do not wait for a missing SIZE_READY (e.g. phone started before the bike).
-        restartFrameGate = true
-        latestJpeg = null
-        latestSeq++
-        val target = displayId
-        Thread {
-            val active = {
-                capturing && displayId == target && lastComponent == component &&
-                    promotionGeneration == generation
-            }
-            val started = SystemClock.elapsedRealtime()
-            var settled = false
-            while (active()) {
-                val readyAt = lastSizeReadyAtMs
-                val now = SystemClock.elapsedRealtime()
-                if (readyAt <= 0L || !sizeConfigured) break
-                if (now - readyAt >= YAHOO_SIZE_SETTLE_MS) {
-                    settled = true
-                    break
-                }
-                try { Thread.sleep(50L) } catch (_: InterruptedException) { return@Thread }
-            }
-            if (!active()) return@Thread
-            val waited = SystemClock.elapsedRealtime() - started
-            if (settled) {
-                Log.i(TAG, "VD SIZE-SETTLE: Yahoo SIZE_READY +500ms, waited=${waited}ms restart=$restartOnVd")
-            } else {
-                // Keep the old fallback ordering, but enter it without the 8s timeout.
-                Log.i(TAG, "VD SIZE-SETTLE: SIZE_READY unavailable; skipping wait (${waited}ms) restart=$restartOnVd")
-            }
-            if (!active()) return@Thread
-            if (restartOnVd) {
-                Log.i(TAG, "restart-on-vd: preparing $component for display $target")
-                restartAppBeforeVdLaunch(component, generation)
-            } else {
-                try {
-                    relocateApp(component, target)
-                    Log.i(TAG, "promoted $component to display $target (relocate; sizeSettled=$settled)")
-                } finally {
-                    if (active()) restartFrameGate = false
-                }
-            }
-        }.apply { name = "pillion-yahoo-size-settle"; isDaemon = true; start() }
     }
 
-    private fun restartAppBeforeVdLaunch(component: String, generation: Long) {
-        val target = displayId
-        if (target < 0) return
-        val pkg = component.substringBefore('/')
-        val active = {
-            capturing && displayId == target && lastComponent == component &&
-                promotionGeneration == generation
+    @Synchronized
+    private fun setCaptureActive(active: Boolean) {
+        if (capturing == active) return
+        resetMarker()
+        synchronized(taskLock) {
+            ++captureGeneration
+            capturing = active
+            latestJpeg = null
+            latestSeq++
         }
-        Thread {
-            if (!active()) return@Thread
-            val task = runCatching { taskAndDisplayForPackage(pkg) }
-                .onFailure { Log.w(TAG, "restart-on-vd: task lookup failed", it) }
-                .getOrNull()
-            val oldTaskId = task?.first
-            if (oldTaskId != null) {
-                val removed = runCatching { removeTaskFromRecents(oldTaskId) }
-                    .onFailure { Log.w(TAG, "restart-on-vd: removeTask failed", it) }
-                    .getOrDefault(false)
-                Log.i(TAG, "restart-on-vd: removeTask($oldTaskId) from display ${task.second} = $removed")
-                if (!removed) {
-                    if (active()) {
-                        relocateApp(component, target)
-                        restartFrameGate = false
-                    }
-                    return@Thread
-                }
-                val goneStart = android.os.SystemClock.uptimeMillis()
-                var gone = false
-                while (active()) {
-                    val current = runCatching { taskAndDisplayForPackage(pkg) }.getOrNull()
-                    if (current?.first != oldTaskId) { gone = true; break }
-                    if (android.os.SystemClock.uptimeMillis() - goneStart >= 1_500L) break
-                    try { Thread.sleep(50L) } catch (_: InterruptedException) { return@Thread }
-                }
-                if (!gone || !active()) {
-                    Log.w(TAG, "restart-on-vd: old task not gone within 1500ms")
-                    if (active()) {
-                        relocateApp(component, target)
-                        restartFrameGate = false
-                    }
-                    return@Thread
-                }
+        if (active) {
+            startHeartbeat()
+            // When lock arrives after Display 0 OFF, the VD wake can affect panel power.
+            // Reassert the already-requested OFF (never blank a requested-ON panel).
+            if (panelBlankRequested) {
+                setMainDisplayPower(false)
+                startPanelOffRetries()
             }
-            // Give the native/Mapbox renderer 500ms for teardown before fresh launch.
-            try { Thread.sleep(500L) } catch (_: InterruptedException) { return@Thread }
-            if (!active()) return@Thread
-            val rc = exec(
-                "am", "start", "--display", target.toString(),
-                "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
-                "-n", component,
-            )
-            val launchStart = android.os.SystemClock.uptimeMillis()
-            var launched: Pair<Int, Int>? = null
+        } else {
+            stopHeartbeat()
+        }
+        Log.i(TAG, "lock capture ${if (active) "ON" else "OFF"}; panel intent=${if (panelBlankRequested) "OFF" else "ON"}")
+    }
+
+    /** Existing Display 0 OFF path, without stopping/reinitializing capture or Yahoo. */
+    @Synchronized
+    private fun blankPanel() {
+        if (displayId < 0) return
+        panelBlankRequested = true
+        // Preserve the original VD wake on physical OFF; heartbeat remains continuous.
+        if (capturing) wakeDisplay(displayId)
+        setMainDisplayPower(false)
+        startPanelOffRetries()
+        Log.i(TAG, "panel OFF; capture=$capturing task placement unchanged")
+        // Rescue the same lock-owned placement only if an earlier request actually failed.
+        synchronized(taskLock) {
+            val task = desiredTask
+            if (task?.onVd == true && restartFrameGate && pendingTask?.isDone == true) {
+                requestTaskPlacement(task.component, true, task.restartOnVd)
+            }
+        }
+    }
+
+    /**
+     * Every new lock/return request invalidates older task work. Serialize shell task operations
+     * on one worker so a canceled asynchronous restart cannot race a newer task return.
+     * Replaying the same desired placement on the same Helper is idempotent.
+     */
+    private fun requestTaskPlacement(component: String, onVd: Boolean, restartOnVd: Boolean, force: Boolean = false): Future<*>? =
+        synchronized(taskLock) {
+            if (displayId < 0 || component.isBlank()) return@synchronized null
+            val previous = desiredTask
+            if (!force && previous != null && previous.component == component && previous.onVd == onVd) {
+                // Retry a failed VD placement only on an explicit resync, not every power edge.
+                if (!onVd || !restartFrameGate || pendingTask?.isDone == false) return@synchronized pendingTask
+            }
+            val request = TaskPlacement(component, onVd, restartOnVd)
+            desiredTask = request
+            restartFrameGate = true
+            latestJpeg = null
+            latestSeq++
+            resetMarker()
+            Log.i(TAG, "task requested target=${if (onVd) displayId else 0} component=$component restart=$restartOnVd")
+            taskExecutor.submit(Runnable {
+                val active = { desiredTask === request && displayId >= 0 }
+                if (!active()) return@Runnable
+                try {
+                    if (onVd) {
+                        val target = displayId
+                        val pkg = component.substringBefore('/')
+                        if (runCatching { taskAndDisplayForPackage(pkg)?.second }.getOrNull() == target) {
+                            Log.i(TAG, "task already on VD; no restart")
+                        } else {
+                            placeTaskOnVd(component, target, restartOnVd, active)
+                        }
+                        // Keep STATUS instead of publishing an empty VD if placement failed.
+                        val deadline = SystemClock.elapsedRealtime() + 1_500L
+                        var placed = false
+                        while (active()) {
+                            if (runCatching { taskAndDisplayForPackage(pkg)?.second }.getOrNull() == target) {
+                                placed = true
+                                break
+                            }
+                            if (SystemClock.elapsedRealtime() >= deadline) break
+                            Thread.sleep(50L)
+                        }
+                        synchronized(taskLock) {
+                            if (active() && placed) restartFrameGate = false
+                        }
+                        if (active()) Log.i(TAG, "task VD placement complete landed=$placed")
+                    } else {
+                        // Never launch a missing app or move an unrelated display's task on return.
+                        val task = runCatching { taskAndDisplayForPackage(component.substringBefore('/')) }.getOrNull()
+                        if (active() && task?.second == displayId) {
+                            relocateApp(component, 0, launchIfAbsent = false)
+                        }
+                        if (active()) {
+                            val landed = runCatching { taskAndDisplayForPackage(component.substringBefore('/'))?.second }.getOrNull()
+                            Log.i(TAG, "task PHONE placement complete display=$landed")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "task placement failed", t)
+                }
+            }).also { pendingTask = it }
+        }
+
+    /** Keep the existing Yahoo SIZE_READY settle and native renderer restart on actual task moves. */
+    private fun placeTaskOnVd(component: String, target: Int, restartOnVd: Boolean, active: () -> Boolean) {
+        if (!active()) return
+        if (component.substringBefore('/') != "jp.co.yahoo.android.apps.navi") {
+            relocateApp(component, target)
+            return
+        }
+        // No wait for a missing SIZE_READY (phone-first startup), as in the parent branch.
+        val started = SystemClock.elapsedRealtime()
+        var settled = false
+        while (active()) {
+            val readyAt = lastSizeReadyAtMs
+            val now = SystemClock.elapsedRealtime()
+            if (readyAt <= 0L || !sizeConfigured) break
+            if (now - readyAt >= YAHOO_SIZE_SETTLE_MS) {
+                settled = true
+                break
+            }
+            Thread.sleep(50L)
+        }
+        if (!active()) return
+        val waited = SystemClock.elapsedRealtime() - started
+        if (settled) {
+            Log.i(TAG, "VD SIZE-SETTLE: Yahoo SIZE_READY +500ms, waited=${waited}ms restart=$restartOnVd")
+        } else {
+            Log.i(TAG, "VD SIZE-SETTLE: SIZE_READY unavailable; skipping wait (${waited}ms) restart=$restartOnVd")
+        }
+        if (!active()) return
+        if (restartOnVd) {
+            Log.i(TAG, "restart-on-vd: preparing $component for display $target")
+            restartAppBeforeVdLaunch(component, target, active)
+        } else {
+            relocateApp(component, target)
+            Log.i(TAG, "task moved $component to display $target (relocate; sizeSettled=$settled)")
+        }
+    }
+
+    private fun restartAppBeforeVdLaunch(component: String, target: Int, active: () -> Boolean) {
+        val pkg = component.substringBefore('/')
+        if (!active()) return
+        val task = runCatching { taskAndDisplayForPackage(pkg) }
+            .onFailure { Log.w(TAG, "restart-on-vd: task lookup failed", it) }
+            .getOrNull()
+        val oldTaskId = task?.first
+        if (oldTaskId != null) {
+            if (!active()) return
+            val removed = runCatching { removeTaskFromRecents(oldTaskId) }
+                .onFailure { Log.w(TAG, "restart-on-vd: removeTask failed", it) }
+                .getOrDefault(false)
+            Log.i(TAG, "restart-on-vd: removeTask($oldTaskId) from display ${task.second} = $removed")
+            if (!removed) {
+                if (active()) relocateApp(component, target)
+                return
+            }
+            val goneStart = SystemClock.uptimeMillis()
+            var gone = false
             while (active()) {
-                launched = runCatching { taskAndDisplayForPackage(pkg) }.getOrNull()
-                if (launched != null) break
-                if (android.os.SystemClock.uptimeMillis() - launchStart >= 1_500L) break
-                try { Thread.sleep(50L) } catch (_: InterruptedException) { return@Thread }
+                val current = runCatching { taskAndDisplayForPackage(pkg) }.getOrNull()
+                if (current?.first != oldTaskId) { gone = true; break }
+                if (SystemClock.uptimeMillis() - goneStart >= 1_500L) break
+                Thread.sleep(50L)
             }
-            if (!active()) return@Thread
-            if (launched?.second != target) relocateApp(component, target)
-            restartFrameGate = false
-            Log.i(TAG, "restart-on-vd: new task=$launched display=$target rc=$rc; fresh JPEG pending")
-        }.apply { name = "pillion-restart-on-vd"; isDaemon = true; start() }
+            if (!gone || !active()) {
+                Log.w(TAG, "restart-on-vd: old task not gone within 1500ms or placement canceled")
+                if (active()) relocateApp(component, target)
+                return
+            }
+        }
+        // Give the native/Mapbox renderer 500ms for teardown before fresh launch.
+        Thread.sleep(500L)
+        if (!active()) return
+        val rc = exec(
+            "am", "start", "--display", target.toString(),
+            "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+            "-n", component,
+        )
+        val launchStart = SystemClock.uptimeMillis()
+        var launched: Pair<Int, Int>? = null
+        while (active()) {
+            launched = runCatching { taskAndDisplayForPackage(pkg) }.getOrNull()
+            if (launched != null) break
+            if (SystemClock.uptimeMillis() - launchStart >= 1_500L) break
+            Thread.sleep(50L)
+        }
+        if (!active()) return
+        if (launched?.second != target) relocateApp(component, target)
+        Log.i(TAG, "restart-on-vd: new task=$launched display=$target rc=$rc; fresh JPEG pending")
     }
 
     /** Android's Recents removeTask primitive; does not force-stop the Yahoo process. */
@@ -728,145 +839,28 @@ object DashServer {
      * the reported bug. Moving the root task (the `am display move-stack` primitive) relocates it
      * regardless of launch mode. Fall back to a fresh launch only when the app isn't running yet.
      */
-    private fun relocateApp(component: String, target: Int) {
+    private fun relocateApp(component: String, target: Int, launchIfAbsent: Boolean = true) {
         val pkg = component.substringBefore('/')
         val before = runCatching { taskAndDisplayForPackage(pkg) }
             .onFailure { Log.w(TAG, "relocate: task lookup failed for $pkg: ${reason(it)}") }
             .getOrNull()
         if (before != null) {
             val (taskId, fromDisplay) = before
+            if (fromDisplay == target) return
             val rc = exec("am", "display", "move-stack", taskId.toString(), target.toString())
             // Re-query where the task actually ended up: move-stack returns rc=0 even when a
             // singleInstance task refuses to move, so the landed display is the source of truth.
             val landed = runCatching { taskAndDisplayForPackage(pkg)?.second }.getOrNull()
             Log.i(TAG, "relocate: task $taskId ($pkg) display $fromDisplay -> $target (rc=$rc, landed=$landed)")
-        } else {
+        } else if (launchIfAbsent) {
             exec(
                 "am", "start", "--display", target.toString(),
                 "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", component,
             )
             Log.i(TAG, "relocate: launched $component on display $target (was not running)")
+        } else {
+            Log.i(TAG, "task return: task absent; skip app launch")
         }
-    }
-
-    /**
-     * v33 camera assist, intentionally isolated from v30's proven power / PROMOTE / DEMOTE flow.
-     *
-     * Pixel's double-POWER shortcut can launch SecureCamera on display 0 while v30 is still finishing
-     * its normal relocation + panel-blank sequence. Do not suppress or reorder any of that existing
-     * logic. Instead, when SecureCamera first becomes the actual top activity, wait briefly for v30's
-     * own transitions to settle, verify that SecureCamera is still top, then cancel only the queued
-     * panel-OFF retries and reopen the physical panel. Camera exit remains entirely v30 behaviour.
-     */
-    private fun startSecureCameraWatcher() {
-        if (secureCameraWatcher != null) return
-        val watcher = Thread {
-            var cameraWasTop = false
-            var queryFailureLogged = false
-            Log.i(TAG, "camera-panel: top-activity watcher started")
-            while (!Thread.currentThread().isInterrupted) {
-                val topResult = runCatching { topActivityOnDisplay(0) }
-                if (topResult.isFailure) {
-                    if (!queryFailureLogged) {
-                        Log.w(TAG, "camera-panel: topActivity query failed: ${reason(topResult.exceptionOrNull()!!)}")
-                        queryFailureLogged = true
-                    }
-                } else {
-                    queryFailureLogged = false
-                }
-
-                val cameraIsTop = isPixelSecureCamera(topResult.getOrNull())
-                if (cameraIsTop && !cameraWasTop) {
-                    scheduleSecureCameraPanelRestore()
-                } else if (!cameraIsTop && cameraWasTop) {
-                    // If Camera disappeared during the settle window, do not wake a stale screen.
-                    secureCameraPanelRestore?.interrupt()
-                    secureCameraPanelRestore = null
-                }
-                cameraWasTop = cameraIsTop
-
-                try {
-                    Thread.sleep(SECURE_CAMERA_POLL_MS)
-                } catch (_: InterruptedException) {
-                    break
-                }
-            }
-            secureCameraPanelRestore?.interrupt()
-            secureCameraPanelRestore = null
-            if (secureCameraWatcher === Thread.currentThread()) secureCameraWatcher = null
-            Log.i(TAG, "camera-panel: top-activity watcher stopped")
-        }.apply {
-            name = "pillion-secure-camera-watch"
-            isDaemon = true
-        }
-        secureCameraWatcher = watcher
-        watcher.start()
-    }
-
-    private fun scheduleSecureCameraPanelRestore() {
-        secureCameraPanelRestore?.interrupt()
-        val restore = Thread {
-            try {
-                Thread.sleep(SECURE_CAMERA_SETTLE_MS)
-            } catch (_: InterruptedException) {
-                return@Thread
-            }
-
-            val top = runCatching { topActivityOnDisplay(0) }
-                .onFailure { Log.w(TAG, "camera-panel: recheck failed: ${reason(it)}") }
-                .getOrNull()
-            if (!isPixelSecureCamera(top)) {
-                Log.i(TAG, "camera-panel: restore skipped; SecureCamera no longer top ($top)")
-                if (secureCameraPanelRestore === Thread.currentThread()) secureCameraPanelRestore = null
-                return@Thread
-            }
-
-            // Order matters: stop every queued panel-OFF retry first, then reopen the panel once.
-            // PROMOTE/DEMOTE, heartbeat, task placement, and Camera exit are deliberately untouched.
-            stopPanelOffRetries()
-            setMainDisplayPower(true)
-            Log.i(TAG, "camera-panel: SecureCamera stable for ${SECURE_CAMERA_SETTLE_MS}ms; cancelled panel-OFF retries and restored main panel ($top)")
-            if (secureCameraPanelRestore === Thread.currentThread()) secureCameraPanelRestore = null
-        }.apply {
-            name = "pillion-secure-camera-panel-restore"
-            isDaemon = true
-        }
-        secureCameraPanelRestore = restore
-        restore.start()
-    }
-
-    /** Current top activity for one display. Prefer the focused root task; fall back to z-order. */
-    private fun topActivityOnDisplay(targetDisplayId: Int): ComponentName? {
-        val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)
-        val onDisplayMethod = atm.javaClass.methods.firstOrNull {
-            it.name == "getAllRootTaskInfosOnDisplay" &&
-                it.parameterTypes.size == 1 &&
-                it.parameterTypes[0] == Int::class.javaPrimitiveType
-        }
-        val onDisplayInfos = runCatching { onDisplayMethod?.invoke(atm, targetDisplayId) as? List<*> }.getOrNull()
-        val infos = onDisplayInfos
-            ?: (atm.javaClass.getMethod("getAllRootTaskInfos").invoke(atm) as List<*>).filter { info ->
-                info != null && runCatching {
-                    info.javaClass.getField("displayId").getInt(info) == targetDisplayId
-                }.getOrDefault(false)
-            }
-
-        var fallback: ComponentName? = null
-        for (info in infos) {
-            info ?: continue
-            val cls = info.javaClass
-            val top = runCatching { cls.getField("topActivity").get(info) as? ComponentName }.getOrNull()
-                ?: continue
-            if (fallback == null) fallback = top
-            val focused = runCatching { cls.getField("isFocused").getBoolean(info) }.getOrDefault(false)
-            if (focused) return top
-        }
-        return fallback
-    }
-
-    private fun isPixelSecureCamera(component: ComponentName?): Boolean {
-        if (component == null || component.packageName != GOOGLE_CAMERA_PACKAGE) return false
-        return component.className.substringAfterLast('.').contains("SecureCameraActivity")
     }
 
     /** (rootTaskId, displayId) of [pkg]'s current task, or null if it isn't running. */
@@ -934,9 +928,18 @@ object DashServer {
                     break
                 }
                 elapsed = delay
-                if (!capturing) break
-                Log.i(TAG, "panel: retrying main display OFF after ${delay}ms")
-                setMainDisplayPower(false)
+                // Capture can now continue while the phone is ON. Guard retries with the
+                // independent panel intent, and serialize with panel restore to avoid late OFF.
+                val applied = synchronized(this) {
+                    if (!panelBlankRequested || panelOffRetry !== Thread.currentThread()) {
+                        false
+                    } else {
+                        Log.i(TAG, "panel: retrying main display OFF after ${delay}ms")
+                        setMainDisplayPower(false)
+                        true
+                    }
+                }
+                if (!applied) break
             }
             if (panelOffRetry === Thread.currentThread()) panelOffRetry = null
         }.apply { isDaemon = true }
@@ -1159,35 +1162,36 @@ object DashServer {
      *  would otherwise outlive the app). */
     private fun shutdown() {
         Log.i(TAG, "shutdown requested; releasing display and exiting")
-        runCatching { demoteApp() }
+        runCatching { returnTaskAndDemote(desiredTask?.component) }
         System.exit(0)
     }
 
-    /** Move the app back to the phone and stop encoding (phone unlocked). */
-    private fun demoteApp() {
-        ++promotionGeneration
-        capturing = false
-        restartFrameGate = false
-        resetMarker()
+    /** Real Stop returns the task even when locked and restores the phone panel. */
+    @Synchronized
+    private fun returnTaskAndDemote(component: String?) {
+        // Preserve Stop ordering: stop retries/capture/heartbeat, return task, restore panel.
+        panelBlankRequested = false
         stopPanelOffRetries()
-        stopHeartbeat()
-        latestJpeg = null
-        val component = lastComponent
-        lastComponent = null
-        component?.let {
-            // Avoid relaunching an absent app during a power-button return.
-            if (runCatching { taskAndDisplayForPackage(it.substringBefore('/')) }.getOrNull() != null) {
-                relocateApp(it, 0)
-            } else {
-                Log.i(TAG, "demote: task absent; skip app launch")
-            }
+        setCaptureActive(false)
+        displayOffsetPx = 0
+        if (!component.isNullOrBlank()) {
+            runCatching { requestTaskPlacement(component, false, false, force = true)?.get(2, TimeUnit.SECONDS) }
+                .onFailure { Log.w(TAG, "session end: task return did not complete", it) }
         }
+        restorePanel()
+    }
+
+    /** Existing physical phone restore path. Do not stop the locked VD or clear its JPEG. */
+    @Synchronized
+    private fun restorePanel() {
+        panelBlankRequested = false
+        stopPanelOffRetries()
         // v40: system wake is required. Direct SurfaceFlinger panel ON can leave the
         // power-group state and physical panel out of sync after pressing POWER.
         wakePhoneViaKeyEvent()
         // Trial: restore the physical panel after waking Android to avoid black-but-interactive state.
         setMainDisplayPower(true)
-        Log.i(TAG, "demoted to phone; requested system wake and panel ON")
+        Log.i(TAG, "panel ON; capture=$capturing task placement unchanged")
     }
 
     private fun wakePhoneViaKeyEvent() {

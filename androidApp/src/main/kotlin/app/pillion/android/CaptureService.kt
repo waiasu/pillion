@@ -59,10 +59,11 @@ class CaptureService : Service() {
     private var powerProbeDisplayThread: HandlerThread? = null
     private var powerProbeDisplayStates: String? = null
     private var lastPhoneDisplayState: Int? = null
+    // Independent of the power-driven promotion flag. Accessed under this Service's monitor.
+    private var lastTaskLocked: Boolean? = null
     // Accessed under the same monitor as promoteDash/demoteDash.
     private var phoneOnDuringPromoteSettle = false
     @Volatile private var dashPromotedAtMs = 0L
-    @Volatile private var dashSawLockedKeyguard = false
     @Volatile private var promotionGeneration = 0L
     private var dashTarget: String? = null
     private var ownsSession = false
@@ -197,6 +198,7 @@ class CaptureService : Service() {
                         DiagnosticFlightRecorder.record(
                             "AUTO", "VD_READY initialOff=$ccuInitiallyOff promoted=${dashPromotedAtMs != 0L} interactive=$interactive locked=$locked"
                         )
+                        refreshTaskPlacement("helper ready")
                         if (ccuInitiallyOff && locked && dashPromotedAtMs == 0L) {
                             promoteDash("CCU initially asleep at Start")
                         } else if (interactive == false && dashPromotedAtMs == 0L) {
@@ -215,8 +217,8 @@ class CaptureService : Service() {
 
 
     /**
-     * Test: SCREEN_ON/OFF are diagnostic only; logical Display 0 edges now
-     * drive power transitions. USER_PRESENT retains its existing fallback.
+     * Display 0 edges still drive power transitions, with the existing USER_PRESENT fallback.
+     * Broadcasts also prompt an independent lock check for task placement and VD capture.
      */
     private fun registerDashScreenReceiver() {
         val receiver = object : BroadcastReceiver() {
@@ -236,6 +238,7 @@ class CaptureService : Service() {
                     if (action == Intent.ACTION_USER_PRESENT) {
                         demoteDash("USER_PRESENT", force = true)
                     }
+                    refreshTaskPlacement("broadcast ${action.substringAfterLast('.')}")
                 }
             }
         }
@@ -301,6 +304,7 @@ class CaptureService : Service() {
                 }
                 if (displayId == Display.DEFAULT_DISPLAY) {
                     onPhoneDisplayState(manager.getDisplay(Display.DEFAULT_DISPLAY)?.state)
+                    refreshTaskPlacement("Display 0 event")
                 }
             }
         }
@@ -309,8 +313,23 @@ class CaptureService : Service() {
         val thread = HandlerThread("pillion-display-power").apply { start() }
         powerProbeDisplayThread = thread
         try {
-            manager.registerDisplayListener(listener, Handler(thread.looper))
+            val handler = Handler(thread.looper)
+            manager.registerDisplayListener(listener, handler)
             powerProbeDisplayListener = listener
+            // Keyguard can change after the physical display edge, or without another edge.
+            // No extra wake lock: poll only during this active VD session on its existing worker.
+            handler.post(object : Runnable {
+                override fun run() {
+                    if (stopping || _mode.value != CastMode.DASH) return
+                    try {
+                        refreshTaskPlacement("lock poll")
+                    } catch (t: Exception) {
+                        Log.w(TAG, "VD lock poll failed", t)
+                    } finally {
+                        if (!stopping) handler.postDelayed(this, TASK_LOCK_POLL_MS)
+                    }
+                }
+            })
         } catch (t: Throwable) {
             thread.quit()
             powerProbeDisplayThread = null
@@ -350,22 +369,30 @@ class CaptureService : Service() {
         return manager.isKeyguardLocked || manager.isDeviceLocked
     }
 
+    /** Lock owns task placement and capture/heartbeat; never change the panel request here. */
+    @Synchronized
+    private fun refreshTaskPlacement(reason: String) {
+        if (stopping || _mode.value != CastMode.DASH) return
+        val component = dashTarget ?: return
+        val locked = isKeyguardLockedNow()
+        if (lastTaskLocked == locked) return
+        val previous = lastTaskLocked
+        lastTaskLocked = locked
+        DiagnosticFlightRecorder.record("VD_TASK", "lock $previous -> $locked trigger=$reason target=${if (locked) "VD" else "PHONE"} capture=$locked")
+        dashModeSource?.setTaskPlacement(component, locked)
+    }
+
     @Synchronized
     private fun promoteDash(reason: String) {
         if (stopping || dashPromotedAtMs != 0L || _mode.value != CastMode.DASH) return
-        val component = dashTarget ?: return
+        if (dashTarget == null) return
         val at = System.currentTimeMillis()
         dashPromotedAtMs = at
         val generation = ++promotionGeneration
         phoneOnDuringPromoteSettle = false
-        dashSawLockedKeyguard = isKeyguardLockedNow()
-        DiagnosticFlightRecorder.record("VD", "PROMOTE trigger=$reason locked=$dashSawLockedKeyguard")
+        DiagnosticFlightRecorder.record("VD", "PROMOTE trigger=$reason locked=${isKeyguardLockedNow()}")
         recordPowerProbe("before PROMOTE")
-        dashModeSource?.promote(component)
-        scope.launch(Dispatchers.IO) {
-            delay(250L)
-            if (generation == promotionGeneration && isKeyguardLockedNow()) dashSawLockedKeyguard = true
-        }
+        dashSource?.blankPanel()
         scope.launch(Dispatchers.IO) {
             delay(PROMOTE_GRACE_MS + 150L)
             synchronized(this@CaptureService) {
@@ -397,9 +424,8 @@ class CaptureService : Service() {
         dashPromotedAtMs = 0L
         promotionGeneration++
         phoneOnDuringPromoteSettle = false
-        dashSawLockedKeyguard = false
         DiagnosticFlightRecorder.record("VD", "DEMOTE trigger=$reason wasPromoted=$wasPromoted force=$force")
-        dashModeSource?.demote()
+        dashSource?.restorePanel()
     }
 
 
@@ -472,21 +498,18 @@ class CaptureService : Service() {
                 displayThread?.join()
                 powerProbeDisplayStates = null
                 lastPhoneDisplayState = null
-                // Keep DEMOTE ahead of engine shutdown / scope cancellation, which can
-                // close the Helper socket. Sending here avoids Android's main-thread
-                // network restriction in Service.onDestroy().
-                if (keepDashHelperOnDestroy) {
-                    DiagnosticFlightRecorder.record("CAPTURE", "cleanup DEMOTE on worker before socket close")
-                    runCatching { dashModeSource?.demote() }
+                // Return the task regardless of lock state before ending the session.
+                // The Helper also runs its existing DEMOTE/restore power sequence here.
+                dashTarget?.let { component ->
+                    DiagnosticFlightRecorder.record("CAPTURE", "cleanup END_SESSION task return + DEMOTE keep=$keepDashHelperOnDestroy")
+                    runCatching { source?.endSession(component, keepDashHelperOnDestroy) }
                 }
                 engine?.stop()
                 DashHelper.stopWatchdog()
                 scope.cancel()
                 releaseWakeLock()
                 // First stop the image source, then let the original connect/Helper tasks finish.
-                runCatching {
-                    if (keepDashHelperOnDestroy) source?.stop() else source?.quit()
-                }
+                runCatching { source?.stop() }
                 runBlocking { scope.coroutineContext[Job]?.join() }
                 if (source != null) {
                     // ensureRunning() uses this same monitor. Never kill a newly spawned helper
@@ -565,6 +588,7 @@ class CaptureService : Service() {
 
     companion object {
         private const val PROMOTE_GRACE_MS = 2500L
+        private const val TASK_LOCK_POLL_MS = 500L
         private const val NOTIF_ID = 1
         private const val CHANNEL_ID = "pillion"
         private const val TAG = "Pillion"
