@@ -34,12 +34,14 @@ class DashStreamScreenSource(
     private val tapSettings: DashTapSettings = DashTapSettings(),
     private val sessionFps: Int = 3,
     private val restartOnVd: Boolean = false,
+    waitForInitialHelper: Boolean = false,
 ) : ScreenSource {
     private val appContext = context.applicationContext
     private val sessionDpi = DashDpi.snap(dpi)
     private val markerMs = DashTapSettings.markerDurationMs(sessionFps)
     private val thread = Thread(::readLoop).apply { isDaemon = true }
     @Volatile private var running = false
+    @Volatile private var initialHelperReady = !waitForInitialHelper
     @Volatile private var ending = false
     @Volatile private var socket: Socket? = null
     @Volatile private var latest: ByteArray? = null
@@ -57,9 +59,19 @@ class DashStreamScreenSource(
         thread.start()
     }
 
+    fun allowInitialHelperConnection() {
+        initialHelperReady = true
+    }
+
     private fun readLoop() {
         var previousHelper: Int? = null
         while (running) {
+            // Only the first connection may be gated by a launch-settings refresh.
+            // Live sessions and subsequent TCP reconnects use the unchanged path.
+            if (!initialHelperReady) {
+                Thread.sleep(RETRY_MS)
+                continue
+            }
             var activeSocket: Socket? = null
             try {
                 // Re-authenticate on each TCP reconnect (including a watchdog helper respawn).

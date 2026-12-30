@@ -30,6 +30,7 @@ import app.pillion.android.AdbPairingCoordinator
 import app.pillion.android.CaptureService
 import app.pillion.android.CcuAutoTrial
 import app.pillion.android.CcuWatcherService
+import app.pillion.android.DashHelper
 import app.pillion.android.DiagnosticExporter
 import app.pillion.android.DiagnosticFlightRecorder
 import app.pillion.android.SdlMirrorController
@@ -317,6 +318,37 @@ class MainActivity : ComponentActivity() {
 
     private fun sendWatcherStart() {
         val attempt = ++watcherStartGeneration
+        val context = applicationContext
+        // Preflight only on the user-initiated Start, while Wi-Fi may still be available.
+        // The watcher owns a separate ADB client; opening the loopback port here lets that
+        // client connect later, even after Wi-Fi is lost. Do not spawn a VD or touch power.
+        DiagnosticFlightRecorder.record("AUTO", "CCU_START_ADB_PREPARE")
+        Thread({
+            val result = runCatching { DashHelper.prepareLoopback(context) }
+            val ready = result.getOrDefault(false)
+            DiagnosticFlightRecorder.record(
+                "AUTO", "CCU_START_ADB_RESULT loopback=$ready" +
+                    (result.exceptionOrNull()?.let { " error=${it.javaClass.simpleName}" } ?: "")
+            )
+            runOnUiThread {
+                if (isDestroyed || isFinishing || !watcherStartPending || watcherStartGeneration != attempt) return@runOnUiThread
+                if (!ready) {
+                    watcherStartPending = false
+                    watcherBusy = false
+                    Toast.makeText(this, "CCU linked Start: loopback ADB unavailable. Connect to Wi-Fi and enable Wireless debugging, then try again.", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                if (CaptureService.mode.value != CastMode.NONE || watcherRunning) {
+                    watcherStartPending = false
+                    watcherBusy = false
+                    return@runOnUiThread
+                }
+                launchWatcher(attempt)
+            }
+        }, "pillion-ccu-start-adb").apply { isDaemon = true; start() }
+    }
+
+    private fun launchWatcher(attempt: Int) {
         try {
             val intent = Intent(this, CcuWatcherService::class.java).setAction(CcuWatcherService.ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)

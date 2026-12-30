@@ -171,7 +171,12 @@ class CaptureService : Service() {
             return
         }
         val yahooFeatures = yahooRequested && component.startsWith("jp.co.yahoo.android.apps.navi/")
-        val source = DashStreamScreenSource(this, dpi, margins, marginColor, tap, fps, yahooFeatures)
+        // A retained Helper may have been launched with older quality/scale values.
+        // Do not send TASK/SIZE commands to it before ensureRunning replaces it; the
+        // existing fast path and parallel RFCOMM startup stay intact for a match.
+        val waitForNewHelper = !DashHelper.hasMatchingLaunchConfig(this, quality, resolution)
+        val source = DashStreamScreenSource(this, dpi, margins, marginColor, tap, fps, yahooFeatures,
+            waitForInitialHelper = waitForNewHelper)
         dashSource = source
         val modeSource = DashModeScreenSource(source, autoDrive, yahooFeatures)
         dashModeSource = modeSource
@@ -188,6 +193,7 @@ class CaptureService : Service() {
             runCatching { DashHelper.ensureRunning(this@CaptureService, quality, resolution, preferExisting = true) }
                 .onSuccess {
                     if (!stopping && _mode.value == CastMode.DASH) {
+                        source.allowInitialHelperConnection()
                         DashHelper.startWatchdog(this@CaptureService, quality, resolution)
                         // The Helper can WAKE to create VD before we check isInteractive.
                         // For a trusted CCU start that began OFF, promote once after Helper
